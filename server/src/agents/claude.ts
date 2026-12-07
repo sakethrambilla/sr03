@@ -109,6 +109,8 @@ const sessions = new Map<string, ClaudeSession>();
 
 type SystemMessage = Extract<SDKMessage, { type: "system" }>;
 const tasksByThread = new Map<string, Map<string, ThreadTask>>();
+// background tasks outlive the lead's turn, so only their own task_notification settles them
+const backgroundTasks = new Set<string>();
 const TASK_STATUS: Record<string, ThreadTask["status"]> = {
   pending: "running",
   running: "running",
@@ -145,6 +147,15 @@ function trackTask(session: ClaudeSession, message: SystemMessage): void {
       if (typeof message.tool_use_id === "string") {
         session.subagentTasks.set(message.tool_use_id, message.task_id);
       }
+      if (message.is_backgrounded) backgroundTasks.add(message.task_id);
+      // a teammate woken by SendMessage restarts under the SendMessage's id, but its messages keep
+      // the spawning call's id, so the original record (and its toolUseId) carries on
+      const resumed = known(message.task_id);
+      if (resumed) {
+        if (resumed.toolUseId) session.subagentTasks.set(resumed.toolUseId, resumed.id);
+        saveTask(session, { ...resumed, status: "running", error: null, endedAt: null });
+        return;
+      }
       saveTask(session, {
         id: message.task_id,
         description: message.description,
@@ -180,6 +191,7 @@ function trackTask(session: ClaudeSession, message: SystemMessage): void {
     case "task_updated": {
       const task = known(message.task_id);
       if (!task) return;
+      if (message.patch.is_backgrounded) backgroundTasks.add(task.id);
       const status = nextStatus(
         task,
         message.patch.status ? TASK_STATUS[message.patch.status] : undefined,
@@ -212,11 +224,25 @@ function trackTask(session: ClaudeSession, message: SystemMessage): void {
   }
 }
 
+// A woken teammate streams under its spawning call's id: a session reopened after parking maps
+// it from the tasks it outlived, and a settled background task goes back to running.
 function taskOf(
   session: ClaudeSession,
   parentToolUseId: string | null | undefined,
 ): string | undefined {
-  return parentToolUseId ? session.subagentTasks.get(parentToolUseId) : undefined;
+  if (!parentToolUseId) return undefined;
+  const tasks = tasksByThread.get(session.threadId);
+  const mapped = session.subagentTasks.get(parentToolUseId);
+  const task = mapped
+    ? tasks?.get(mapped)
+    : [...(tasks?.values() ?? [])].find((t) => t.toolUseId === parentToolUseId);
+  if (!task) return mapped;
+  session.subagentTasks.set(parentToolUseId, task.id);
+  if (task.status !== "running" && (!mapped || backgroundTasks.has(task.id))) {
+    backgroundTasks.add(task.id);
+    saveTask(session, { ...task, status: "running", endedAt: null });
+  }
+  return task.id;
 }
 
 // the CLI backgrounds a task and lets the turn end right away — its result lands as a
@@ -241,7 +267,7 @@ function settleTasks(session: ClaudeSession): void {
   const tasks = tasksByThread.get(session.threadId);
   if (!tasks) return;
   for (const task of tasks.values()) {
-    if (task.status !== "running") continue;
+    if (task.status !== "running" || backgroundTasks.has(task.id)) continue;
     saveTask(session, {
       ...task,
       status: session.interrupted ? "failed" : "done",
