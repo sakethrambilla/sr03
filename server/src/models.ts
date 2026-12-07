@@ -220,6 +220,8 @@ export function defaultProviderId(): ProviderId {
   return isProviderId(value) ? value : DEFAULT_PROVIDER_ID;
 }
 
+const LONG_CONTEXT = /^claude-(opus|sonnet|fable)-/;
+
 async function readClaudeCatalog(): Promise<ModelOption[]> {
   const { claudeExecutable } = await import("./agents/claudeExecutable.ts");
   const executable = await claudeExecutable();
@@ -233,14 +235,22 @@ async function readClaudeCatalog(): Promise<ModelOption[]> {
   });
   try {
     const models = await session.supportedModels();
-    return models.length === 0
-      ? FALLBACKS.claude
-      : models.map((model) => ({
-          slug: model.value,
-          label: model.displayName,
-          hint: model.description,
-          resolved: model.resolvedModel,
-        }));
+    if (models.length === 0) return FALLBACKS.claude;
+    const slugs = new Set(models.map((model) => model.value));
+    return models.flatMap((model) => {
+      const row: ModelOption = {
+        slug: model.value,
+        label: model.displayName,
+        hint: model.description,
+        resolved: model.resolvedModel,
+      };
+      const long = `${model.value}[1m]`;
+      // supportedModels lists no context sizes; Claude Code picks the 1M window from this suffix
+      if (model.value === DEFAULT_MODEL || !LONG_CONTEXT.test(model.resolvedModel ?? model.value) || model.value.endsWith("[1m]") || slugs.has(long)) {
+        return [row];
+      }
+      return [row, { ...row, slug: long, label: `${model.displayName} (1M context)` }];
+    });
   } finally {
     session.close();
   }
